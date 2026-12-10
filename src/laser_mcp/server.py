@@ -21,8 +21,8 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-import design as design_mod
-import rld
+from laser_mcp import design as design_mod
+from laser_mcp import rld
 
 # designs/ lives at the project root (one level above src/laser_mcp)
 DESIGNS_DIR = Path(__file__).resolve().parent.parent.parent / "designs"

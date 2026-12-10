@@ -34,7 +34,7 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
-_HEADER_PATH = Path(__file__).parent / "rld_header.bin"
+_HEADER_PATH = Path(__file__).resolve().parent.parent.parent / "rld_header.bin"
 _HEADER_LEN = 302173
 
 _BLOB = bytes.fromhex(

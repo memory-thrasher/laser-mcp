@@ -1,8 +1,9 @@
-"""Byte-for-byte parity test: Python rld.py vs the user's C++ obj2rld binary.
+"""Byte-for-byte parity test: Python rld writer vs the user's C++ obj2rld binary.
 
-Discovers ground-truth pairs empirically: for every .obj, run the C++ binary
-and check whether its output matches any checked-in .rld. Cases where it
-matches are ground truth; the Python port must reproduce them exactly.
+Discovers ground-truth pairs empirically: for every .obj in the laser repo,
+run the C++ binary and check whether its output matches any checked-in .rld.
+Cases where it matches are ground truth; the Python port must reproduce them
+exactly.
 """
 import subprocess
 import sys
@@ -10,17 +11,12 @@ import tempfile
 from pathlib import Path
 
 REPO = Path("/home/sid/projects/laser")
-sys.path.insert(0, str(REPO / "laser-mcp"))
+sys.path.insert(0, str(REPO / "laser-mcp" / "src"))
 
-import rld  # noqa: E402
+from laser_mcp import rld  # noqa: E402
 
 
-def find_cases() -> list[tuple[Path, Path]]:
-    """Pair every .obj with a checked-in .rld that the C++ binary reproduces.
-
-    Handles multi-object OBJs: the binary writes one .rld per `o` object,
-    so we compare each produced file against every candidate .rld.
-    """
+def find_cases() -> list[tuple[Path, Path, str]]:
     rls = {p.name: p for p in REPO.glob("*.rld")}
     cases = []
     for obj in sorted(REPO.glob("*.obj")):
@@ -44,13 +40,10 @@ def main() -> int:
     print(f"{len(cases)} ground-truth cases found")
     failures = 0
     for obj, ref, produced_name in cases:
-        # obj_to_rld_groups produces one .rld per object; find the matching one
         groups = rld.obj_to_rld_groups(obj.read_text())
-        # produced_name is like "p_Back.rld" -> object name "Back"
         obj_name = produced_name[2:-4]  # strip "p_" and ".rld"
         py = groups.get(obj_name)
         if py is None:
-            # fall back: maybe the group name differs; try single-object path
             py = rld.obj_to_rld(obj.read_text())
         ref_bytes = ref.read_bytes()
         if py == ref_bytes:
