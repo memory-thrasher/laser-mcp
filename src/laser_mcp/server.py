@@ -1,17 +1,25 @@
-"""laser-mcp: MCP server for authoring and exporting laser cut designs.
+"""laser-mcp: MCP server for authoring laser-cut designs and driving Ruida
+controllers directly over UDP — no RDWorks required.
 
-Hooks into the user's flow: design (declarative shapes) -> OBJ -> .rld.
-The .rld writer is a pure-Python port verified byte-for-byte against the
-user's obj2rld binary (see tests/test_parity.py).
+One declarative spec (mm, Y-up), two interchangeable outputs:
+  design -> OBJ -> .rld                       RDWorks-compatible interchange
+                                             (pure-Python writer verified
+                                             byte-for-byte vs the obj2rld C++
+                                             oracle; see tests/test_parity.py)
+  design -> RD stream -> framed UDP -> controller buffer     (direct send)
 
 Tools:
-  - laser_design      author a design from a declarative shape list
+  - laser_design      author a design from a declarative shape list -> .obj/.rld
   - laser_convert     convert an existing .obj file to .rld
-  - laser_preview     render a design (or .obj/.rld) to a PNG preview
+  - laser_preview     render a design (or .obj) to a PNG preview
   - laser_info        report bounds/contour/path counts for a design
+  - laser_build_job   build an on-disk RD job (geometry + speed/power + wire bytes)
+  - laser_render_job  render a built job to PNG for visual validation
+  - laser_send_job    transfer a built job to the controller over UDP
 
-Safety: nothing here touches the laser hardware. Transfer (send to machine)
-is deliberately NOT implemented in this server yet (Phase 2).
+Safety: laser_send_job transfers a job to the controller's buffer but never
+starts the cut — starting is a separate manual act on the machine panel. Pass
+dry_run=True to log datagrams without transmitting. Test on scrap/air first.
 """
 from __future__ import annotations
 
