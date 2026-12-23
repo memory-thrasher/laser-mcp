@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Virtual environment
+.venv/
+
+# Generated artifacts (regenerable via the MCP tools)
+jobs/
+designs/
+
+# OS / editor
+.DS_Store

@@ -47,6 +47,55 @@ _MARKER = bytes.fromhex("d96e9d01")
 _PATH_TAIL_NULLS = 44 + 18 * 8  # 188
 _FILE_TAIL_NULLS = 45 + 8 + 28  # 81
 
+# ---------------------------------------------------------------------------
+# Header parameter patching (for wire-protocol experiments).
+#
+# VERIFIED by controlled RDWorks save-diff (experiments/rd_saves/, 2026-12-12):
+# four .rld files saved from one base, differing only in speed (137/211) and
+# power (61/71).  A float64 slot is a SPEED field iff it varies with the speed
+# knob and is independent of power; a POWER field iff the converse.  The 302173-
+# byte header holds TWO identical parameter regions.  Speed lives in 2 slots;
+# power is replicated across 24 slots (6 blocks of 4 consecutive f64).  RDWorks
+# writes the layer value to every slot, so we mirror that.  Values are verbatim
+# float64 (e.g. 137.0, 61.0).  patch_header() is the write mechanism.
+# ---------------------------------------------------------------------------
+HDR_SPEED_OFFSETS = (0x19A, 0x499D4)
+HDR_POWER_OFFSETS = (
+    0x1A2, 0x1AA, 0x1B2, 0x1BA,          # region 1: block adjacent to speed
+    0x21E, 0x226, 0x22E, 0x236,          # region 1: block 2
+    0x276, 0x27E, 0x286, 0x28E,          # region 1: block 3
+    0x499DC, 0x499E4, 0x499EC, 0x499F4,  # region 2: block adjacent to speed
+    0x49A58, 0x49A60, 0x49A68, 0x49A70,  # region 2: block 2
+    0x49AB0, 0x49AB8, 0x49AC0, 0x49AC8,  # region 2: block 3
+)
+
+
+def patch_header(header: bytearray, patches: dict[int, float]) -> None:
+    """Write float64 values at the given header offsets (in place)."""
+    for off, val in patches.items():
+        struct.pack_into("<d", header, off, val)
+
+
+def param_patches(speed: float | None = None, power: float | None = None,
+                   extra: dict[int, float] | None = None) -> dict[int, float]:
+    """Build an offset->value patch map from named speed/power (+ raw extras).
+
+    Writes ``speed`` to every verified speed slot and ``power`` to every verified
+    power slot (RDWorks replicates the values across all of them).  Defaults are
+    None -> no patch -> byte-identical output.  ``extra`` is a raw {offset: value}
+    dict for fields discovered later (e.g. frequency).
+    """
+    patches: dict[int, float] = {}
+    if speed is not None:
+        for o in HDR_SPEED_OFFSETS:
+            patches[o] = float(speed)
+    if power is not None:
+        for o in HDR_POWER_OFFSETS:
+            patches[o] = float(power)
+    if extra:
+        patches.update(extra)
+    return patches
+
 
 def load_header() -> bytes:
     data = _HEADER_PATH.read_bytes()
@@ -378,8 +427,11 @@ def obj_to_paths(
     return paths, horizontal_axis, vertical_axis, unused_axis
 
 
-def paths_to_rld(paths: list[Path], horizontal: int, vertical: int) -> bytes:
+def paths_to_rld(paths: list[Path], horizontal: int, vertical: int,
+                 header_patches: dict[int, float] | None = None) -> bytes:
     out = bytearray(load_header())
+    if header_patches:
+        patch_header(out, header_patches)
     out += struct.pack("<H", len(paths))
     for i, path in enumerate(paths):
         bb = _bounds_of(path.perimeter)
@@ -413,7 +465,8 @@ def paths_to_rld(paths: list[Path], horizontal: int, vertical: int) -> bytes:
     return bytes(out)
 
 
-def obj_to_rld(obj_text: str, scale: float = 1.0) -> bytes:
+def obj_to_rld(obj_text: str, scale: float = 1.0,
+               header_patches: dict[int, float] | None = None) -> bytes:
     """Convert OBJ text to .rld bytes. If the OBJ has multiple `o` objects,
     the groups are processed independently and their paths merged into one
     .rld (the C++ binary writes one .rld per object; use obj_to_rld_groups()
@@ -421,10 +474,11 @@ def obj_to_rld(obj_text: str, scale: float = 1.0) -> bytes:
     """
     vertices, lines, faces = parse_obj(obj_text)
     paths, horizontal, vertical, _ = obj_to_paths(vertices, lines, faces, scale)
-    return paths_to_rld(paths, horizontal, vertical)
+    return paths_to_rld(paths, horizontal, vertical, header_patches)
 
 
-def obj_to_rld_groups(obj_text: str, scale: float = 1.0) -> dict[str, bytes]:
+def obj_to_rld_groups(obj_text: str, scale: float = 1.0,
+                      header_patches: dict[int, float] | None = None) -> dict[str, bytes]:
     """Convert OBJ text to a dict of {object_name: .rld bytes}, one per `o`
     object — matching the C++ binary's behavior of writing one .rld per object.
     """
@@ -434,7 +488,7 @@ def obj_to_rld_groups(obj_text: str, scale: float = 1.0) -> dict[str, bytes]:
             group.vertices, group.lines, group.faces, scale
         )
         name = group.name or "unnamed"
-        result[name] = paths_to_rld(paths, horizontal, vertical)
+        result[name] = paths_to_rld(paths, horizontal, vertical, header_patches)
     return result
 
 

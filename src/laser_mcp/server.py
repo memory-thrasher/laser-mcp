@@ -23,10 +23,18 @@ from mcp.server.mcpserver import MCPServer
 
 from laser_mcp import design as design_mod
 from laser_mcp import rld
+from laser_mcp import rd_build
+from laser_mcp import rd_proto
+from laser_mcp import rd_send
 
 # designs/ lives at the project root (one level above src/laser_mcp)
 DESIGNS_DIR = Path(__file__).resolve().parent.parent.parent / "designs"
 DESIGNS_DIR.mkdir(exist_ok=True)
+
+# jobs/ holds the on-disk RD job copies produced by laser_build_job and
+# consumed by laser_render_job / laser_send_job.
+JOBS_DIR = Path(__file__).resolve().parent.parent.parent / "jobs"
+JOBS_DIR.mkdir(exist_ok=True)
 
 mcp = MCPServer("laser-mcp")
 
@@ -75,6 +83,25 @@ def _resolve_design(spec: dict[str, Any]) -> design_mod.Design:
 def _bounds_str(d: design_mod.Design) -> str:
     xmin, ymin, xmax, ymax = d.bounds()
     return f"{xmin:.2f}..{xmax:.2f} x {ymin:.2f}..{ymax:.2f} mm ({xmax-xmin:.1f} x {ymax-ymin:.1f})"
+
+
+def _close_contour(points):
+    """Close a contour for RD cutting: append the first point if not closed."""
+    pts = list(points)
+    if len(pts) >= 2 and pts[0] != pts[-1]:
+        pts.append(pts[0])
+    return pts
+
+
+def _resolve_job_path(job: str) -> Path:
+    """Resolve a job argument: an existing path, or a name under jobs/."""
+    p = Path(job)
+    if p.exists():
+        return p
+    for cand in (JOBS_DIR / f"{job}.json", JOBS_DIR / job):
+        if cand.exists():
+            return cand
+    raise FileNotFoundError(f"job not found: {job}")
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +249,161 @@ def laser_info(spec: dict[str, Any]) -> dict[str, Any]:
         "segments": total_segments,
         "axes": {"horizontal": h, "vertical": v, "unused": u},
     }
+
+
+# ---------------------------------------------------------------------------
+# RD direct-send tools: build -> render -> send, for any arbitrary geometry
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def laser_build_job(spec: dict[str, Any], speed_mm_s: float, power_pct: float,
+                    name: str = "", e732: int = 0,
+                    save: bool = True) -> dict[str, Any]:
+    """Build an on-disk RD job copy from a declarative shape spec.
+
+    This produces the sendable artifact. laser_render_job draws it for
+    validation; laser_send_job transmits it. The job file (JSON) stores the
+    closed cut paths, the cut parameters, and the computed RD stream, so the
+    exact bytes that will go on the wire are inspectable before sending.
+
+    Shape vocabulary is the same as laser_design (rect, circle, polygon,
+    rounded_rect, slot, text). Coordinates are millimetres, Y-up.
+
+    Args:
+        spec: {"name": str, "shapes": [ {...}, ... ]}
+        speed_mm_s: cut speed in mm/s.
+        power_pct: laser power percent (0-100).
+        name: job name (defaults to spec["name"], else "job").
+        e732: per-session E7 32 byte (0x00 or 0x0b; both observed ACKed).
+        save: write the job file under jobs/.
+
+    Returns: job path, bounds, shape/path/point counts, RD stream size, and
+    whether the design packet fits a single UDP datagram.
+    """
+    d = _resolve_design(spec)
+    job_name = (name or spec.get("name") or "job").strip() or "job"
+    paths = [_close_contour(c.points) for c in d.contours]
+    rd = rd_build.build_path_rd_stream(paths, speed_mm_s, power_pct, e732=e732)
+    design_pkt = rd_proto.frame(rd)
+    xmin, ymin, xmax, ymax = d.bounds()
+    result: dict[str, Any] = {
+        "name": job_name,
+        "shapes": len(d.contours),
+        "paths": len(paths),
+        "points": sum(len(p) for p in paths),
+        "bounds_mm": _bounds_str(d),
+        "speed_mm_s": speed_mm_s,
+        "power_pct": power_pct,
+        "e732": e732,
+        "rd_stream_bytes": len(rd),
+        "design_packet_bytes": len(design_pkt),
+        "fits_single_datagram": len(design_pkt) <= 1472,
+    }
+    if save:
+        job_path = JOBS_DIR / f"{job_name}.json"
+        job = {
+            "version": 1,
+            "name": job_name,
+            "speed_mm_s": speed_mm_s,
+            "power_pct": power_pct,
+            "e732": e732,
+            "rd_filename": job_name[:8],
+            "paths": [[[x, y] for (x, y) in p] for p in paths],
+            "bounds_mm": [xmin, ymin, xmax, ymax],
+            "rd_stream_hex": rd.hex(),
+        }
+        job_path.write_text(json.dumps(job, indent=2))
+        result["job"] = str(job_path)
+    return result
+
+
+@mcp.tool()
+def laser_render_job(job: str, scale: int = 8, pad: int = 24) -> dict[str, Any]:
+    """Render an on-disk RD job copy to a PNG for visual validation.
+
+    Reads the job file produced by laser_build_job and draws its cut paths
+    (one colour per path) plus the job parameters. Use this to eyeball the
+    geometry before sending.
+
+    Args:
+        job: path to the job file, or a job name (resolved under jobs/).
+        scale: pixels per millimetre.
+        pad: margin in pixels.
+
+    Returns: PNG path, bounds, and path/point counts.
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    job_path = _resolve_job_path(job)
+    data = json.loads(job_path.read_text())
+    paths = [[(p[0], p[1]) for p in path] for path in data["paths"]]
+    name = data.get("name", "job")
+    xmin, ymin, xmax, ymax = data["bounds_mm"]
+    W = int(round((xmax - xmin) * scale)) + 2 * pad
+    H = int(round((ymax - ymin) * scale)) + 2 * pad
+    img = Image.new("RGB", (W, H), "white")
+    dr = ImageDraw.Draw(img)
+
+    palette = ["#d62728", "#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b"]
+    for i, path in enumerate(paths):
+        pts = [((px - xmin) * scale + pad, H - ((py - ymin) * scale + pad))
+               for (px, py) in path]
+        dr.line(pts, fill=palette[i % len(palette)], width=2)
+
+    try:
+        font = ImageFont.load_default(size=max(12, scale))
+    except TypeError:
+        font = ImageFont.load_default()
+    label = (f"{name}  {xmax-xmin:.2f} x {ymax-ymin:.2f} mm  "
+             f"spd {data.get('speed_mm_s')}  pwr {data.get('power_pct')}%")
+    dr.text((pad, 4), label, fill="black", font=font)
+
+    out = JOBS_DIR / f"{name}_render.png"
+    img.save(out)
+    return {
+        "png": str(out),
+        "job": str(job_path),
+        "name": name,
+        "bounds_mm": f"{xmin:.2f}..{xmax:.2f} x {ymin:.2f}..{ymax:.2f}",
+        "paths": len(paths),
+        "points": sum(len(p) for p in paths),
+        "width_px": W,
+        "height_px": H,
+    }
+
+
+@mcp.tool()
+def laser_send_job(job: str, dry_run: bool = False,
+                   laser_ip: str = rd_send.LASER_IP,
+                   laser_port: int = rd_send.LASER_PORT,
+                   ack_timeout: float = 1.0) -> dict[str, Any]:
+    """Send an on-disk RD job copy to the laser controller.
+
+    Reads the job file produced by laser_build_job and transfers it over UDP
+    (poll -> pre-cmd -> design -> commit). This buffers the job on the
+    controller; it does NOT start the cut — starting is a separate manual act
+    on the machine panel. Test on scrap/air first, and only from a host that
+    can reach the laser.
+
+    Args:
+        job: path to the job file, or a job name (resolved under jobs/).
+        dry_run: if True, build and log the datagrams without transmitting.
+        laser_ip / laser_port: controller endpoint (default 10.16.1.30:50200).
+        ack_timeout: seconds to wait for each controller ACK.
+
+    Returns: sent, per-step ACKs, packet sizes, a log trace, and any error.
+    """
+    job_path = _resolve_job_path(job)
+    data = json.loads(job_path.read_text())
+    rd = bytes.fromhex(data["rd_stream_hex"])
+    result = rd_send.send_rd_stream(
+        rd,
+        filename=data.get("rd_filename", data.get("name", "RDIRECT")[:8]),
+        laser_ip=laser_ip, laser_port=laser_port,
+        dry_run=dry_run, ack_timeout=ack_timeout,
+    )
+    result["job"] = str(job_path)
+    result["name"] = data.get("name")
+    return result
 
 
 def main() -> None:
